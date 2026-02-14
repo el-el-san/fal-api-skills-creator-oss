@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Runtime files
+*.pid
+*.sock
+*.wal
+*.log
+
+# Cache
+.cache/
+*.cache
+
+# Secrets (never commit)
+.env
+.env.*
+*.key
+credentials.json
+secrets.json
+mcp.json
+
+# Large media files
+*.wav
+voice-id.md
+*.mp3
+*.mp4
+*.avi
+*.mov
+*.flac
+
+# Output files
+output/
+
+# Generated skill output (created by fal-skill-creator)
+.claude/skills/*/
+!.claude/skills/fal-skill-creator/
+!.claude/skills/fal-model-list/

@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""
+$skill_name - fal.ai model wrapper with queue manager support.
+
+Pre-configured for model: $model_id
+Uses queue daemon for rate-limited execution when available.
+Falls back to direct fal.ai API calls if daemon is unavailable.
+
+Usage:
+    python $python_name.py --args '$example_args'
+    python $python_name.py --args '...' --output ./results --auto-filename
+    python $python_name.py --no-queue --args '...'  # Force sync-only direct call
+"""
+
+import argparse
+import json
+import logging
+import sys
+import os
+from pathlib import Path
+
+# Force UTF-8 encoding
+try:
+    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
+    if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
+except Exception:
+    pass
+
+# Preset configuration
+MODEL_ID = '$model_id'
+RUNTIME_LAYOUT_VERSION = "v2"
+logger = logging.getLogger(MODEL_ID.replace("/", "-"))
+
+
+def _api_key_arg_enabled() -> bool:
+    """Deprecated --api-key opt-in switch for temporary compatibility."""
+    value = os.environ.get("FAL_ALLOW_API_KEY_ARG", "").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
+def _add_scripts_to_path():
+    """Add script directory to path for imports."""
+    sys.path.insert(0, os.path.dirname(__file__))
+
+
+def _parse_args(args: argparse.Namespace) -> dict:
+    """Parse submit args from CLI arguments."""
+    parsed = {}
+    if args.args:
+        parsed = json.loads(args.args)
+    elif args.args_file:
+        with open(args.args_file, encoding='utf-8') as f:
+            parsed = json.load(f)
+
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"--args/--args-file must contain a JSON object, got {type(parsed).__name__}"
+        )
+    return parsed
+
+
+def _parse_bool(value, default: bool = False) -> bool:
+    """Parse loose boolean values from config files."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    if value is None:
+        return default
+    return bool(value)
+
+
+def _load_runtime_defaults(skill_dir: Path) -> tuple[dict, Path | None]:
+    """Load runtime defaults from queue_config.yaml if available."""
+    defaults = {"poll_interval": 5.0, "max_polls": 120, "sync_only": False}
+    config_path = skill_dir / "queue_config.yaml"
+    if not config_path.exists():
+        return defaults, None
+
+    config = {}
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        yaml = None
+    yaml_error_type = getattr(yaml, "YAMLError", ValueError)
+
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            if yaml is not None:
+                loaded = yaml.safe_load(f)
+                if isinstance(loaded, dict):
+                    config = loaded
+            else:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or ":" not in line:
+                        continue
+                    key, value = line.split(":", 1)
+                    config[key.strip()] = value.strip()
+    except (OSError, ValueError, yaml_error_type):
+        return defaults, config_path
+
+    try:
+        poll_interval = float(config.get("poll_interval", defaults["poll_interval"]))
+    except (TypeError, ValueError):
+        poll_interval = defaults["poll_interval"]
+    if poll_interval <= 0:
+        poll_interval = defaults["poll_interval"]
+
+    try:
+        job_timeout = float(config.get("job_timeout", poll_interval * defaults["max_polls"]))
+    except (TypeError, ValueError):
+        job_timeout = poll_interval * defaults["max_polls"]
+    if job_timeout <= 0:
+        job_timeout = poll_interval * defaults["max_polls"]
+
+    max_polls = max(1, int(job_timeout / poll_interval))
+    sync_only = _parse_bool(config.get("sync_only", defaults["sync_only"]), defaults["sync_only"])
+    return {"poll_interval": poll_interval, "max_polls": max_polls, "sync_only": sync_only}, config_path
+
+
+def _resolve_runtime_dir(skill_dir: Path) -> Path:
+    """Build a per-skill runtime dir to avoid cross-skill daemon reuse."""
+    safe_skill = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in skill_dir.name)
+    safe_model = "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in MODEL_ID)
+    return Path.home() / ".cache" / "fal-queue" / f"{safe_skill}__{safe_model}__{RUNTIME_LAYOUT_VERSION}"
+
+
+def run_with_queue(
+    args: argparse.Namespace,
+    poll_interval: float,
+    max_polls: int,
+    sync_only: bool,
+    config_path: Path | None,
+    runtime_dir: Path,
+) -> dict:
+    """Run job via queue manager."""
+    _add_scripts_to_path()
+    from queue_client import submit_and_wait
+
+    return submit_and_wait(
+        model_id=MODEL_ID,
+        submit_args=_parse_args(args),
+        api_key=args.api_key,
+        output_dir=args.output,
+        output_file=args.output_file,
+        auto_filename=args.auto_filename,
+        poll_interval=poll_interval,
+        max_polls=max_polls,
+        save_logs_to_dir=args.save_logs,
+        save_logs_inline=args.save_logs_inline,
+        sync_only=sync_only,
+        runtime_dir=runtime_dir,
+        config_path=config_path,
+    )
+
+
+def run_direct(
+    args: argparse.Namespace,
+    poll_interval: float,
+    max_polls: int,
+    sync_only: bool,
+) -> dict:
+    """Run directly via fal API (fallback)."""
+    _add_scripts_to_path()
+    from fal_api_call import run_fal_api_job
+
+    return run_fal_api_job(
+        model_id=MODEL_ID,
+        submit_args=_parse_args(args),
+        api_key=args.api_key,
+        output_dir=args.output,
+        output_file=args.output_file,
+        auto_filename=args.auto_filename,
+        poll_interval=poll_interval,
+        max_polls=max_polls,
+        save_logs_to_dir=args.save_logs,
+        save_logs_inline=args.save_logs_inline,
+        sync_only=sync_only,
+    )
+
+
+def _emit_result(result: dict) -> None:
+    """Write result JSON to stdout."""
+    sys.stdout.write("\n=== Result ===\n")
+    sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False))
+    sys.stdout.write("\n")
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+    api_key_arg_enabled = _api_key_arg_enabled()
+
+    parser = argparse.ArgumentParser(
+        description=f"{MODEL_ID} wrapper",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--args", "-a", help="Submit arguments (JSON string)")
+    parser.add_argument("--args-file", help="Submit arguments from JSON file")
+    parser.add_argument(
+        "--api-key",
+        "-k",
+        help=(
+            "DEPRECATED: fal.ai API key. Disabled by default; "
+            "set FAL_ALLOW_API_KEY_ARG=1 for temporary compatibility."
+            if api_key_arg_enabled
+            else argparse.SUPPRESS
+        ),
+    )
+    parser.add_argument("--output", "-o", default="./output", help="Output directory")
+    parser.add_argument("--output-file", "-O", help="Output file path (must stay under --output)")
+    parser.add_argument("--auto-filename", action="store_true", help="Use auto filename")
+    parser.add_argument("--poll-interval", type=float, default=None, help="Poll interval (seconds, default: queue_config.yaml)")
+    parser.add_argument("--max-polls", type=int, default=None, help="Max poll attempts (default: computed from queue_config.yaml)")
+    parser.add_argument("--save-logs", action="store_true", help="Save logs to logs/")
+    parser.add_argument("--save-logs-inline", action="store_true", help="Save logs alongside output")
+    parser.add_argument(
+        "--sync-only",
+        action="store_true",
+        help="Use fal.run sync API for execution (queue manager still used unless --no-queue)",
+    )
+    parser.add_argument("--no-queue", action="store_true", help="Skip queue manager and force sync-only direct API")
+
+    args = parser.parse_args()
+    if args.api_key and not api_key_arg_enabled:
+        parser.error(
+            "--api-key is disabled by default. Set FAL_KEY environment variable, "
+            "or temporarily set FAL_ALLOW_API_KEY_ARG=1 if migration is not complete."
+        )
+    if args.api_key:
+        logger.warning(
+            "--api-key is deprecated and may expose secrets via process list/history. "
+            "Prefer FAL_KEY environment variable."
+        )
+    skill_dir = Path(__file__).parent.parent
+    runtime_defaults, config_path = _load_runtime_defaults(skill_dir)
+    runtime_dir = _resolve_runtime_dir(skill_dir)
+
+    poll_interval = args.poll_interval if args.poll_interval is not None else runtime_defaults["poll_interval"]
+    max_polls = args.max_polls if args.max_polls is not None else runtime_defaults["max_polls"]
+    config_sync_only = bool(runtime_defaults.get("sync_only", False))
+    sync_only = bool(config_sync_only or args.sync_only)
+    force_sync_only_fallback = False
+
+    # Try queue manager first (unless --no-queue)
+    if not args.no_queue:
+        if sync_only:
+            logger.info("sync_only enabled: queue manager will execute jobs via fal.run sync API")
+        try:
+            result = run_with_queue(args, poll_interval, max_polls, sync_only, config_path, runtime_dir)
+            _emit_result(result)
+            return
+        except ImportError:
+            logger.info("Queue client not available, using direct call")
+            force_sync_only_fallback = True
+        except ConnectionError as e:
+            logger.info(f"Queue manager unavailable: {e}, using direct call")
+            force_sync_only_fallback = True
+        except Exception as e:
+            logger.error(f"Queue manager job failed: {e}")
+            logger.error("Not falling back to direct call to avoid duplicate execution.")
+            sys.exit(1)
+    else:
+        logger.info("--no-queue specified: using fal.run sync API directly")
+
+    # Fallback to direct call
+    try:
+        direct_sync_only = bool(sync_only or args.no_queue or force_sync_only_fallback)
+        result = run_direct(args, poll_interval, max_polls, direct_sync_only)
+        _emit_result(result)
+    except KeyboardInterrupt:
+        logger.error("Interrupted by user")
+        sys.exit(130)
+    except Exception as e:
+        logger.error(f"Error: {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

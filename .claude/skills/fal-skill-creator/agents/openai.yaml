@@ -1,0 +1,4 @@
+interface:
+  display_name: "fal.ai Skill Creator"
+  short_description: "Generate fal.ai model skills with queue-safe scripts"
+  default_prompt: "Use $fal-skill-creator to generate a skill for this fal.ai model ID."
